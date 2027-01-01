@@ -2,7 +2,7 @@
 
 This toolkit will support repeatable production tasks for commercial real estate marketing materials such as property flyers, offering memoranda, and tour books.
 
-**Current status** — Documentation only. There are no scripts to install or run.
+[Document Explorer v1](scripts/DocumentExplorer.md) is a read-only learning exercise awaiting InDesign testing.
 
 ## Using the toolkit
 
