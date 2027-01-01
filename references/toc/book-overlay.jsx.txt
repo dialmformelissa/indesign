@@ -1,0 +1,447 @@
+#target indesign
+/*
+ * Example Project | Sample ADDITIONAL SITES
+ * Rebuild the left TOC list on page 2 of the existing Cover-TOC .indd.
+ * The list comes from the CURRENT order and page counts in the open .indb.
+ *
+ * PREVIEW: read-only; outputs a site/page report beside the Book.
+ * APPLY: saves a native .indd backup, then regenerates the dark-blue TOC
+ *        panel on a dedicated layer. Does not change any site document,
+ *        site numbering, cover, source map, or Book order.
+ *
+ * The existing TOC is customized, not a configured native TOC story.
+ * This script therefore adds an editable overlay rather than invoking
+ * Document.createTOC(), which would disrupt the existing layout.
+ *
+ * Page numbers follow the book's existing convention: the first SITE
+ * is page 1. The two front-matter pages are excluded from the TOC labels.
+ *
+ * IMPORTANT: Review PREVIEW names/pages, then APPLY. Export a NEW PDF
+ * and check hyperlinks/bookmarks in the actual PDF; native PDF export
+ * options and Book setup affect navigation.
+ */
+(function () {
+    var REQUIRED_SITE_COUNT = 13;
+    var GENERATED_PREFIX = "DEMO_AUTO_TOC_";
+    var GENERATED_LAYER = "DEMO | Generated TOC";
+    var log = [];
+    var errors = [];
+    var warnings = [];
+    var books = [];
+    var book, tocEntry, tocDoc, tocWasAlreadyOpen = false;
+    var restoreUnits = null;
+    var modeInput = prompt(
+        "Example Project | Update the Table of Contents\n\n" +
+        "PREVIEW = inspect current Book; no edits.\n" +
+        "APPLY = back up and rebuild only the TOC panel.\n\n" +
+        "Run PREVIEW before APPLY.", "PREVIEW");
+    if (modeInput === null) { return; }
+    var mode = String(modeInput).replace(/^\s+|\s+$/g, "").toUpperCase();
+    if (mode !== "PREVIEW" && mode !== "APPLY") {
+        alert("Enter PREVIEW or APPLY.");
+        return;
+    }
+
+    try {
+        book = chooseBook();
+        if (!book) { return; }
+        add("Example Project - TOC " + mode);
+        add("Date: " + new Date());
+        add("Book: " + book.fullName.fsName);
+        if (book.modified) {
+            warn("The Book panel contains UNSAVED changes; save the .indb first.");
+        }
+        if (book.bookContents.length < REQUIRED_SITE_COUNT + 1) {
+            warn("Book contains " + book.bookContents.length +
+                " documents. Expected a Cover-TOC plus 13 sites.");
+        }
+        // Find the existing Cover/TOC document without inventing a new file.
+        var coverCount = 0;
+        for (var b = 0; b < book.bookContents.length; b++) {
+            var entry = book.bookContents.item(b);
+            if (/cover.*toc|toc.*cover|table.of.contents/i.test(entry.name)) {
+                tocEntry = entry;
+                coverCount++;
+            }
+        }
+        if (coverCount !== 1) {
+            throw new Error("Found " + coverCount +
+                " Cover-TOC files. Expected exactly one named like 'Cover-TOC Addl Sites.indd'.");
+        }
+        if (book.bookContents.item(0).id !== tocEntry.id) {
+            throw new Error("Cover-TOC must be first in the Book. Move it to the top before running.");
+        }
+        var tocFile = asFile(tocEntry.fullName);
+        if (!tocFile.exists) { throw new Error("Missing Cover-TOC file: " + tocFile.fsName); }
+        var documentOrder = [];
+        var frontPageCount = 0;
+        var bookDocCounter = 0;
+        var siteCounter = 1;
+        var unsavedSiteDocs = 0;
+        for (var i = 0; i < book.bookContents.length; i++) {
+            var bc = book.bookContents.item(i);
+            var file = asFile(bc.fullName);
+            if (!file.exists) {
+                throw new Error("Missing Book file: " + file.fsName);
+            }
+            var existing = findOpenDocument(file);
+            var openedHere = !existing;
+            var doc = null;
+            try {
+                doc = existing ? existing : app.open(file, false);
+                if (doc.modified) {
+                    unsavedSiteDocs++;
+                    warn("Open document has unsaved edits: " + doc.name);
+                }
+                if (bc.id === tocEntry.id) {
+                    frontPageCount = doc.pages.length;
+                    add("Front matter: " + doc.name + " (" + frontPageCount + " pages)");
+                    continue;
+                }
+                var address = getCoverAddress(doc);
+                if (!address) {
+                    address = addressFromFilename(doc.name);
+                    warn("Could not read site name from the cover of " + doc.name +
+                        "; using filename: " + address);
+                }
+                if (!address || address.length < 4 || /cover|table of contents/i.test(address)) {
+                    throw new Error("Cannot reliably identify site in: " + doc.name);
+                }
+                if (doc.pages.length < 2) {
+                    throw new Error("Site document has fewer than 2 pages: " + doc.name);
+                }
+                var range = "";
+                try { range = String(bc.documentPageRange); } catch (ignoreRange) { }
+                var firstLabel = "";
+                try { firstLabel = String(doc.pages.item(0).name); } catch (ignoreLabel) { }
+                var row = {
+                    number: siteCounter,
+                    name: address,
+                    page: bookDocCounter + 1,
+                    length: doc.pages.length,
+                    source: file,
+                    range: range,
+                    firstLabel: firstLabel,
+                    physical: frontPageCount + bookDocCounter + 1
+                };
+                documentOrder.push(row);
+                add(siteCounter + ") " + address +
+                    " | TOC " + row.page +
+                    " | " + row.length + " pages" +
+                    " | Book cached range " + range +
+                    " | first page label " + firstLabel);
+                siteCounter++;
+                bookDocCounter += doc.pages.length;
+            } finally {
+                if (openedHere && doc && doc.isValid) {
+                    try { doc.close(SaveOptions.NO); }
+                    catch (closeError) { warn("Could not close " + doc.name + ": " + closeError); }
+                }
+            }
+        }
+        add("Total sites found: " + documentOrder.length);
+        add("Site-section page count (excluding front matter): " + bookDocCounter);
+        add("PDF physical page count expected: " + (frontPageCount + bookDocCounter));
+        add("TOC page labels intentionally EXCLUDE the " + frontPageCount + " cover/TOC pages.");
+
+        // Never silently guess when the three additions are missing or extra docs exist.
+        if (documentOrder.length !== REQUIRED_SITE_COUNT) {
+            throw new Error("EXPECTED 13 SITES; found " + documentOrder.length +
+                ". Adjust Book membership/order before APPLY.");
+        }
+        if (frontPageCount !== 2) {
+            throw new Error("The Cover-TOC file has " + frontPageCount +
+                " pages instead of 2. This script's panel geometry is based on page 2.");
+        }
+        if (mode === "PREVIEW") {
+            add("RESULT: PREVIEW ONLY. NO documents modified.");
+            var previewPath = writeReport(book, mode, log, warnings, errors);
+            alert("TOC PREVIEW finished.\n\n" +
+                documentOrder.length + " sites found.\n" +
+                "First entry: " + documentOrder[0].name + " | " + documentOrder[0].page + "\n" +
+                "Last entry: " + documentOrder[documentOrder.length - 1].name + " | " +
+                documentOrder[documentOrder.length - 1].page + "\n" +
+                "Warnings: " + warnings.length + "\n\n" +
+                "Report: " + previewPath.fsName +
+                "\n\nNo changes were made.");
+            return;
+        }
+        if (book.modified || unsavedSiteDocs > 0) {
+            throw new Error("Save the Book and ALL open site documents first, then rerun APPLY. " +
+                "No source files were modified.");
+        }
+        if (!confirm("CONFIRM TOC REBUILD\n\n" +
+                     "Book: " + book.name + "\n" +
+                     "Sites: " + documentOrder.length + "\n" +
+                     "First: " + documentOrder[0].name + " (page " + documentOrder[0].page + ")\n" +
+                     "Last: " + documentOrder[documentOrder.length - 1].name +
+                     " (page " + documentOrder[documentOrder.length - 1].page + ")\n\n" +
+                     "Only the Cover-TOC INDD will be saved. Continue?")) { return; }
+
+        tocDoc = findOpenDocument(tocFile);
+        tocWasAlreadyOpen = !!tocDoc;
+        if (!tocDoc) { tocDoc = app.open(tocFile, false); }
+        if (tocDoc.modified) { throw new Error("Cover-TOC document has unsaved changes. Save it first."); }
+        // Never depend on current ruler/display measurement settings.
+        try {
+            restoreUnits = app.scriptPreferences.measurementUnit;
+            app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
+        } catch (unitErr) { warn("Could not force point units; verify TOC layout."); }
+        var timeSuffix = timestamp();
+        var backupFolder = new Folder(book.fullName.parent.fsName + "/DEMO_TOC_Backups_" + timeSuffix);
+        if (!backupFolder.exists && !backupFolder.create()) {
+            throw new Error("Backup folder could not be created: " + backupFolder.fsName);
+        }
+        var backupFile = new File(backupFolder.fsName + "/" + tocDoc.name);
+        if (backupFile.exists) { throw new Error("Backup already exists; abort: " + backupFile.fsName); }
+        tocDoc.saveACopy(backupFile);
+        if (!backupFile.exists) { throw new Error("Backup creation failed; no changes made."); }
+        add("BACKUP: " + backupFile.fsName);
+
+        var page = tocDoc.pages.item(1);
+        // Reuse the script-owned layer if present; otherwise create it above artwork.
+        var oldLayer = tocDoc.layers.itemByName(GENERATED_LAYER);
+        var layer;
+        if (oldLayer.isValid) {
+            layer = oldLayer;
+            layer.locked = false;
+            layer.visible = true;
+        } else {
+            layer = tocDoc.layers.add({name: GENERATED_LAYER, visible: true});
+        }
+        try { layer.move(LocationOptions.AT_BEGINNING); } catch (layerPosErr) {
+            warn("Could not explicitly bring generated TOC layer to front; inspect output.");
+        }
+        removePreviousGenerated(tocDoc, GENERATED_PREFIX, warnings);
+        var built = rebuildPanel(tocDoc, page, layer, documentOrder,
+                                 GENERATED_PREFIX, warnings);
+        add("TOC: built " + built.frames.length + " editable rows.");
+        if (built.frames.length !== documentOrder.length) {
+            throw new Error("TOC row count mismatch; Cover-TOC was NOT saved.");
+        }
+        if (built.oversetCount > 0) {
+            throw new Error(built.oversetCount +
+                " TOC rows overflow. Cover-TOC was NOT saved; inspect/undo before trying again.");
+        }
+        var hyperlinkCount = 0;
+        // External-page links: optional/fail-safe. Bookmarks are verified after PDF export.
+        for (var h = 0; h < documentOrder.length; h++) {
+            var item = documentOrder[h];
+            var openSite = findOpenDocument(item.source);
+            var openedSiteHere = !openSite;
+            try {
+                if (!openSite) { openSite = app.open(item.source, false); }
+                var dest = tocDoc.hyperlinkExternalPageDestinations.add(openSite.pages.item(0));
+                try { dest.label = GENERATED_PREFIX + "DEST_" + (h+1); } catch (eDestLabel) {}
+                var src = tocDoc.hyperlinkPageItemSources.add(built.frames[h]);
+                var link = tocDoc.hyperlinks.add(src, dest);
+                try { link.name = GENERATED_PREFIX + "LINK_" + (h+1); } catch (eLinkName) {}
+                hyperlinkCount++;
+            } catch (linkErr) {
+                warn("Hyperlink " + (h+1) + " could not be generated: " + linkErr +
+                     ". The TOC text is still present. Check PDF navigation later.");
+            } finally {
+                if (openedSiteHere && openSite && openSite.isValid) {
+                    try { openSite.close(SaveOptions.NO); } catch (closeLinkErr) { }
+                }
+            }
+        }
+        add("Generated native hyperlinks: " + hyperlinkCount + "/" + documentOrder.length);
+        tocDoc.save();
+        add("SAVED TOC: " + tocDoc.fullName.fsName);
+        add("Other site documents modified by this script: 0");
+        add("Next: Export Book to NEW PDF and verify every TOC destination and bookmark.");
+        add("RESULT: APPLY completed.");
+        var report = writeReport(book, mode, log, warnings, errors);
+        alert("TOC updated.\n\n" + documentOrder.length + " sites\n" +
+              built.frames.length + " TOC rows\n" +
+              hyperlinkCount + " hyperlinks attempted successfully\n" +
+              warnings.length + " warnings\n\n" +
+              "Saved: " + tocDoc.name + "\n" +
+              "Report: " + report.fsName + "\n\n" +
+              "Now EXPORT BOOK to a new PDF. Verify page 2 and bookmarks.");
+    } catch (fatal) {
+        errors.push(String(fatal));
+        add("ERROR: " + String(fatal));
+        var emergencyReport = null;
+        try { if (book) { emergencyReport = writeReport(book, mode, log, warnings, errors); } }
+        catch (ignoreReport) { }
+        alert("STOP - TOC NOT VERIFIED\n\n" + fatal +
+              "\n\n" + (emergencyReport ? "Report: " + emergencyReport.fsName : "No report generated.") +
+              "\n\nIf APPLY had started, do NOT save an incomplete Cover-TOC document. " +
+              "Restore its native backup if needed.");
+    } finally {
+        if (restoreUnits !== null) {
+            try { app.scriptPreferences.measurementUnit = restoreUnits; } catch (eRestoreUnits) { }
+        }
+        // Only close a document opened by the script if it has no pending edits.
+        if (tocDoc && tocDoc.isValid && !tocWasAlreadyOpen && !tocDoc.modified) {
+            try { tocDoc.close(SaveOptions.NO); } catch (ignoreCloseTOC) { }
+        }
+    }
+
+    function add(s) { log.push(String(s)); }
+    function warn(s) { warnings.push(String(s)); add("WARNING: " + s); }
+    function asFile(f) { return (f instanceof File) ? f : new File(String(f)); }
+    function chooseBook() {
+        var matches = [];
+        for (var i=0;i<app.books.length;i++) {
+            var b=app.books.item(i);
+            if (/Sample|Additional Sites|Example Project/i.test(b.name)) { matches.push(b); }
+        }
+        if (matches.length===1) { return matches[0]; }
+        if (matches.length===0) {
+            alert("Open the Sample Additional Sites .indb in InDesign's Book panel first.");
+            return null;
+        }
+        var menu = "Choose the number of the BOOK to update:\n";
+        for (var j=0;j<matches.length;j++) { menu += (j+1) + ". " + matches[j].name + "\n"; }
+        var answer = prompt(menu, "1");
+        if (answer===null) { return null; }
+        var n=parseInt(answer,10);
+        if (isNaN(n)||n<1||n>matches.length) { alert("Invalid Book number."); return null; }
+        return matches[n-1];
+    }
+    function findOpenDocument(f) {
+        var needle=asFile(f).fsName.toLowerCase();
+        for (var i=0;i<app.documents.length;i++) {
+            var doc=app.documents.item(i);
+            try { if (doc.saved && doc.fullName.fsName.toLowerCase()===needle) { return doc; } }
+            catch (ignore) { }
+        }
+        return null;
+    }
+    function getCoverAddress(doc) {
+        if (!doc.pages.length) { return ""; }
+        var frames=doc.pages.item(0).textFrames.everyItem().getElements();
+        for (var i=0;i<frames.length;i++) {
+            var s=String(frames[i].contents);
+            if (s.length>150) { continue; }
+            s=s.replace(/[\x18\u0018]/g, "").replace(/[\r\n]+/g," ");
+            s=s.replace(/^\s*(?:\d{1,2}\s*)?\)\s*/, "").replace(/^\s+|\s+$/g, "");
+            var m=s.match(/^(.+?),\s*Exampleville,\s*XX\s*$/i);
+            if (m && m[1].length>3) {
+                return m[1].replace(/^\d{1,2}\s*\)\s*/, "")
+                           .replace(/^\s+|\s+$/g, "");
+            }
+        }
+        return "";
+    }
+    function addressFromFilename(name) {
+        var s=String(name).replace(/\.indd$/i, "");
+        s=s.replace(/^Exampleville[_\s-]*XX[_\s-]*/i, "");
+        s=s.replace(/[_\s-]+Site[_\s-]+Summary.*$/i, "");
+        s=s.replace(/[_\s-]+DEMO$/i, "");
+        s=s.replace(/_/g, " ");
+        return s.replace(/^\s+|\s+$/g, "");
+    }
+    function ensureColor(doc,name,rgb) {
+        var c=doc.colors.itemByName(name);
+        if (!c.isValid) { c=doc.colors.add({name:name,model:ColorModel.PROCESS,
+                                                space:ColorSpace.RGB,colorValue:rgb}); }
+        return c;
+    }
+    function removePreviousGenerated(doc,prefix,warns) {
+        for (var i=doc.hyperlinks.length-1;i>=0;i--) {
+            try {
+                var link=doc.hyperlinks.item(i);
+                if (String(link.name).indexOf(prefix)===0) { link.remove(); }
+            } catch (ignoreLink) { }
+        }
+        for (var j=doc.hyperlinkExternalPageDestinations.length-1;j>=0;j--) {
+            try {
+                var dest=doc.hyperlinkExternalPageDestinations.item(j);
+                if (String(dest.label).indexOf(prefix)===0) { dest.remove(); }
+            } catch (ignoreDest) { }
+        }
+        var items=doc.pageItems.everyItem().getElements();
+        for (var k=items.length-1;k>=0;k--) {
+            try {
+                if (String(items[k].label).indexOf(prefix)===0) { items[k].remove(); }
+            } catch (eRemove) { warns.push("Could not remove an old script-generated TOC object: " + eRemove); }
+        }
+    }
+    function rebuildPanel(doc,page,layer,entries,prefix,warns) {
+        var navy=ensureColor(doc,"DEMO TOC Navy (Auto)",[28,56,76]);
+        var white=doc.swatches.itemByName("Paper");
+        if (!white.isValid) { white=ensureColor(doc,"DEMO TOC White (Auto)",[255,255,255]); }
+        var none=doc.swatches.itemByName("None");
+        var bounds=page.bounds;
+        var sx=(Number(bounds[3])-Number(bounds[1]))/792;
+        var sy=(Number(bounds[2])-Number(bounds[0]))/612;
+        function xy(y,x){return [Number(bounds[0])+y*sy,Number(bounds[1])+x*sx];}
+        function rect(top,left,bottom,right) {
+            var tl=xy(top,left),br=xy(bottom,right);return [tl[0],tl[1],br[0],br[1]];
+        }
+        var back=page.rectangles.add();
+        back.itemLayer=layer;
+        back.geometricBounds=rect(96,35,521,395);
+        back.fillColor=navy;
+        if (none.isValid) { back.strokeColor=none; }
+        back.strokeWeight=0;
+        back.label=prefix+"BACKGROUND";
+        var frames=[];
+        var overset=0;
+        var yStart=113;
+        var yEnd=486;
+        var rowStep=entries.length>1 ? (yEnd-yStart)/(entries.length-1) : 0;
+        for (var i=0;i<entries.length;i++) {
+            var row=page.textFrames.add();
+            row.itemLayer=layer;
+            var y=yStart+(rowStep*i);
+            row.geometricBounds=rect(y,55,y+24,375);
+            row.textFramePreferences.insetSpacing=[0,0,0,0];
+            row.contents=(i+1)+") "+entries[i].name+"\t"+entries[i].page;
+            row.label=prefix+"ROW_"+(i+1);
+            var para=row.paragraphs.item(0);
+            para.pointSize=(entries[i].name.length>34 ? 11.7 : 13.0);
+            para.leading=15.5;
+            para.fillColor=white;
+            para.justification=Justification.LEFT_ALIGN;
+            // Dotted tab leader, ending at the same right edge for every row.
+            try {
+                para.tabStops.add({position:(314*sx)+"pt",
+                                    alignment:TabStopAlignment.RIGHT_ALIGN,
+                                    leader:". "});
+            } catch (tabErr) {
+                warns.push("Row "+(i+1)+" dotted leader unsupported: "+tabErr+
+                           ". You may need to set tab leaders in the InDesign Paragraph panel.");
+            }
+            try {
+                var openSans=app.fonts.itemByName("Open Sans\tRegular");
+                if (openSans.isValid) { para.appliedFont=openSans; }
+            } catch (fontErr) { }
+            // Keep all row frames on a fixed, even 13-row grid; do not auto-fit them.
+            // Only shrink type on overflow.
+            if (row.overflows) {
+                try {para.pointSize=11.2;para.leading=13.3;} catch (ignoreResize) {}
+            }
+            if (row.overflows) { overset++; warns.push("Row "+(i+1)+" overflows: "+entries[i].name); }
+            frames.push(row);
+        }
+        return {frames:frames,oversetCount:overset};
+    }
+    function timestamp() {
+        var d=new Date();
+        function z(n){return (n<10?"0":"")+n;}
+        return d.getFullYear()+z(d.getMonth()+1)+z(d.getDate())+"_"+
+               z(d.getHours())+z(d.getMinutes())+z(d.getSeconds());
+    }
+    function writeReport(book,mode,content,warnings,errors) {
+        var s=content.join("\r\n")+"\r\n\r\n";
+        s+="WARNINGS ("+warnings.length+")\r\n";
+        for (var i=0;i<warnings.length;i++) {s+=" - "+warnings[i]+"\r\n";}
+        s+="ERRORS ("+errors.length+")\r\n";
+        for (var k=0;k<errors.length;k++) {s+=" - "+errors[k]+"\r\n";}
+        var f=new File(book.fullName.parent.fsName+"/DEMO_TOC_"+mode+"_"+timestamp()+".txt");
+        f.encoding="UTF-8";
+        f.lineFeed="Windows";
+        if (!f.open("w")) {
+            f=new File(Folder.myDocuments.fsName+"/DEMO_TOC_"+mode+"_"+timestamp()+".txt");
+            if (!f.open("w")) {throw new Error("Could not save TOC report to the Book folder or Documents.");}
+        }
+        f.write(s);
+        f.close();
+        return f;
+    }
+})();

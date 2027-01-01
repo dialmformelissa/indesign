@@ -4,6 +4,14 @@ This toolkit will support repeatable production tasks for commercial real estate
 
 **Current status** — Documentation only. There are no scripts to install or run.
 
+## Table of contents references
+
+These sanitized ExtendScript snapshots are for future development only. Keep them outside InDesign. Start a separately versioned revision after checking the target Book structure.
+
+- [Editable overlay from an open Book](references/toc/book-overlay.md)
+- [Native TOC with backups and bookmarks](references/toc/native-backup.md)
+- [Direct native TOC with in-place saves](references/toc/native-direct.md)
+
 ## Using the toolkit
 
 1. Choose a [manual script](scripts/README.md) for a task you run on demand or a [startup script](startup-scripts/README.md) for automation that loads when InDesign launches.
