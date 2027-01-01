@@ -1,0 +1,397 @@
+#target indesign
+/*
+ Example Project
+ Book TOC + PDF bookmarks | InDesign ExtendScript (.jsx)
+
+ PURPOSE
+   - Builds the native InDesign TOC on page 2 of Cover TOC.indd.
+   - Uses non-printing source markers on a hidden layer so existing page
+     content, heading styles, formatting and site summaries are untouched.
+   - Enables Include Book Documents, Create PDF Bookmarks and text anchors.
+   - Adds right-aligned page numbers with dot leaders.
+   - Safely re-runnable (does not create duplicate source markers/TOCs).
+
+ IMPORTANT
+   - INITIAL marker placement is based on the 25-page sample PDF.
+     It targets physical book pages, NOT typed page-number text.
+   - Once placed, the markers remain attached to their actual InDesign pages
+     when book page counts change. Rebuild the TOC to update numbering.
+   - This script never invokes Book.updateAllNumbers(), synchronizes styles,
+     changes existing page numbering, inserts pages or exports a PDF.
+   - Edits the ORIGINAL open book and its referenced .indd documents in place.
+   - Does NOT create a backup, a copy of the book, or duplicate source documents.
+
+ RUN
+   Open the .indb. In Window > Utilities > Scripts, place the .jsx into
+   the User Scripts Panel folder, then double-click it in the panel.
+   Review the preview; press OK to proceed. Export the full Book as Adobe PDF,
+   checking Bookmarks and Hyperlinks in the PDF Export dialog.
+*/
+
+(function () {
+    var CFG = {
+        bookName: "Example Survey.indb",
+        coverName: "Cover TOC.indd",
+        expectedFirstRunPages: 25,
+        markerLayer: "DEMO TOC Navigation Markers [hidden]",
+        tocLayer: "DEMO TOC Navigation [visible]",
+        sourceOverview: "DEMO-Example-TOC-SOURCE-OVERVIEW",
+        sourceSite: "DEMO-Example-TOC-SOURCE-SITE",
+        entryOverview: "DEMO-Example-TOC-ENTRY-OVERVIEW",
+        entrySite: "DEMO-Example-TOC-ENTRY-SITE",
+        tocStyle: "DEMO Example SURVEY BOOK TOC",
+        tocFrameLabel: "DEMO_Example_TOC_VISIBLE_FRAME",
+        entries: [
+            { key: "overview_map", page: 3,  type: "overview", title: "Sample Market Map" },
+            { key: "visits",       page: 4,  type: "overview", title: "Sample Visits" },
+            { key: "avails_comps", page: 5,  type: "overview", title: "Availabilities & Comparables" },
+            { key: "site_1",       page: 6,  type: "site", title: "1) Sample Site 1" },
+            { key: "site_2",       page: 9,  type: "site", title: "2) Sample Site 2" },
+            { key: "site_3",       page: 13, type: "site", title: "3) Sample Site 3" },
+            { key: "site_4",       page: 16, type: "site", title: "4) Sample Site 4" },
+            { key: "site_5",       page: 19, type: "site", title: "5) Sample Site 5" },
+            { key: "site_6",       page: 23, type: "site", title: "6) Sample Site 6" }
+        ]
+    };
+
+    var oldMeasurement;
+    var records = [];
+    var book, coverDoc, sourceDocs = [];
+    var newlyOpenedDocs = [];
+    var logLines = [];
+    var startedEditing = false;
+
+    function fail(message) { throw new Error(message); }
+    function pad(n, width) {
+        var s = String(n);
+        while (s.length < width) s = "0" + s;
+        return s;
+    }
+    function markerLabel(key) { return "DEMO_Example_TOC_MARKER__" + key; }
+    function writeLine(msg) { logLines.push(String(msg)); }
+    function fileSame(f1, f2) {
+        try { return String(f1.fsName).toLowerCase() === String(f2.fsName).toLowerCase(); }
+        catch (e) { return false; }
+    }
+    function findBook() {
+        var result = null;
+        for (var i = 0; i < app.books.length; i++) {
+            if (app.books[i].name.toLowerCase() === CFG.bookName.toLowerCase()) {
+                if (result) fail("Two books with the same name are open. Close the unrelated one.");
+                result = app.books[i];
+            }
+        }
+        if (!result) fail("Open this InDesign Book (.indb) first:\n" + CFG.bookName);
+        return result;
+    }
+    function findOpenDocument(f) {
+        for (var i = 0; i < app.documents.length; i++) {
+            var d = app.documents[i];
+            try { if (d.saved && fileSame(d.fullName, f)) return d; }
+            catch (e) {}
+        }
+        return null;
+    }
+    function loadBookDocuments() {
+        var total = 0;
+        var coverIndex = -1;
+        if (book.bookContents.length === 0) fail("The book contains no InDesign documents.");
+
+        for (var i = 0; i < book.bookContents.length; i++) {
+            var bc = book.bookContents[i];
+            var f = bc.fullName;
+            if (!f || !f.exists) fail("A Book document is missing or offline:\n" + bc.name +
+                                     "\nRelink it in the Book panel before running this script.");
+            var d = findOpenDocument(f);
+            if (!d) {
+                // Open source documents without windows; keep the cover visible.
+                d = app.open(f, bc.name.toLowerCase() === CFG.coverName.toLowerCase());
+                newlyOpenedDocs.push(d);
+            }
+            if (d.modified) fail("Unsaved edits exist in: " + d.name +
+                                 "\nSave it first, then run this script again.");
+            var info = {bookIndex: i, file: f, doc: d, first: total + 1,
+                        last: total + d.pages.length, count: d.pages.length};
+            sourceDocs.push(info);
+            total = info.last;
+            if (bc.name.toLowerCase() === CFG.coverName.toLowerCase()) {
+                if (coverIndex !== -1) fail("Duplicate Cover TOC.indd documents in this book.");
+                coverIndex = i;
+                coverDoc = d;
+            }
+        }
+        if (coverIndex !== 0) fail("Cover TOC.indd must be the FIRST document in this book.\n" +
+                                   "Book order was not changed.");
+        if (coverDoc.pages.length < 2) fail("Cover TOC.indd must contain at least two pages.\n" +
+                                           "No pages were inserted.");
+        return total;
+    }
+    function existingItemsWithLabel(doc, label) {
+        var found = [];
+        var items = doc.allPageItems;
+        for (var i = 0; i < items.length; i++) {
+            try { if (items[i].isValid && items[i].label === label) found.push(items[i]); }
+            catch (e) {}
+        }
+        return found;
+    }
+    function findPreviousMarkers() {
+        var result = {};
+        for (var i = 0; i < CFG.entries.length; i++) {
+            var entry = CFG.entries[i];
+            var matches = [];
+            for (var j = 0; j < sourceDocs.length; j++) {
+                var found = existingItemsWithLabel(sourceDocs[j].doc, markerLabel(entry.key));
+                for (var k = 0; k < found.length; k++)
+                    matches.push({item:found[k], info:sourceDocs[j]});
+            }
+            if (matches.length > 1) fail("Duplicate navigation markers for " + entry.title +
+                                         ". Manual cleanup required before rerun.");
+            if (matches.length === 1) result[entry.key] = matches[0];
+        }
+        return result;
+    }
+    function infoAtBookPage(physicalPage) {
+        for (var i = 0; i < sourceDocs.length; i++) {
+            if (sourceDocs[i].first <= physicalPage && physicalPage <= sourceDocs[i].last) {
+                return {info: sourceDocs[i], page: sourceDocs[i].doc.pages[physicalPage - sourceDocs[i].first]};
+            }
+        }
+        fail("Physical book page " + physicalPage + " does not exist.");
+    }
+    function buildPreview(ex, total) {
+        var out = [];
+        out.push("BOOK: " + book.name);
+        out.push("DOCUMENTS: " + sourceDocs.length + "  |  PAGES: " + total);
+        out.push("TOC DESTINATION: " + CFG.coverName + ", page 2");
+        out.push("");
+        out.push("ENTRIES (initial physical page / current page label):");
+        for (var i = 0; i < CFG.entries.length; i++) {
+            var e = CFG.entries[i], p, info, bookPage;
+            if (ex[e.key]) {
+                p = ex[e.key].item.parentPage;
+                if (!p || !p.isValid) fail("Navigation marker is not attached to a page: " + e.title);
+                info = ex[e.key].info;
+                bookPage = info.first + p.documentOffset;
+                out.push("  " + pad(bookPage,2) + " [" + p.name + "] " + e.title + " (existing anchor)");
+                if (String(p.name) !== String(bookPage))
+                    out.push("      CHECK PAGE NUMBER: printed label differs from physical book page");
+            } else {
+                if (total !== CFG.expectedFirstRunPages) fail(
+                    "This book has " + total + " pages, but the verified PDF has " +
+                    CFG.expectedFirstRunPages + ".\nNew navigation markers cannot safely be placed. " +
+                    "Recheck the page map first.");
+                var dest = infoAtBookPage(e.page);
+                out.push("  " + pad(e.page,2) + " [" + dest.page.name + "] " + e.title);
+                if (String(dest.page.name) !== String(e.page))
+                    out.push("      CHECK PAGE NUMBER: printed label differs from physical book page");
+            }
+        }
+        out.push("");
+        out.push("EDITS THE ORIGINAL BOOK DIRECTLY; NO BACKUP OR COPY IS MADE.");
+        out.push("Adds hidden navigation anchors and a visible TOC on page 2.");
+        out.push("It will NOT renumber pages, change existing titles, or export a PDF.");
+        return out.join("\n");
+    }
+    function getLayer(doc, name, visible) {
+        var result = doc.layers.itemByName(name);
+        if (!result.isValid) result = doc.layers.add({name:name});
+        result.locked = false;
+        result.visible = visible;
+        return result;
+    }
+    function getSourceStyle(doc, name) {
+        var s = doc.paragraphStyles.itemByName(name);
+        if (!s.isValid) s = doc.paragraphStyles.add({name:name});
+        s.pointSize = 6;
+        s.leading = 8;
+        s.spaceAfter = 0;
+        return s;
+    }
+    function getInk(doc) {
+        var col = doc.colors.itemByName("DEMO TOC Navy - Script");
+        if (!col.isValid) {
+            col = doc.colors.add({name:"DEMO TOC Navy - Script",
+                                  model:ColorModel.PROCESS,
+                                  space:ColorSpace.RGB, colorValue:[12,39,61]});
+        }
+        return col;
+    }
+    function getEntryStyle(doc, name, fontSize, extraAbove, color) {
+        var s = doc.paragraphStyles.itemByName(name);
+        if (!s.isValid) s = doc.paragraphStyles.add({name:name});
+        s.pointSize = fontSize;
+        s.leading = 21;
+        s.spaceBefore = extraAbove;
+        s.spaceAfter = 4;
+        s.leftIndent = 0;
+        s.rightIndent = 0;
+        s.justification = Justification.LEFT_ALIGN;
+        s.fillColor = color;
+        // Reserve the right edge for the page number; dots fill the tab.
+        for (var i=s.tabStops.length-1; i>=0; i--) s.tabStops[i].remove();
+        s.tabStops.add({position:"412pt", alignment:TabStopAlignment.RIGHT_ALIGN, leader:"."});
+        return s;
+    }
+    function makeOrRefreshMarkers(previous) {
+        for (var i = 0; i < CFG.entries.length; i++) {
+            var e = CFG.entries[i];
+            var dest = previous[e.key] || infoAtBookPage(e.page);
+            var doc = previous[e.key] ? previous[e.key].info.doc : dest.info.doc;
+            var pg = previous[e.key] ? previous[e.key].item.parentPage : dest.page;
+            var layer = getLayer(doc, CFG.markerLayer, true);
+            var style = getSourceStyle(doc, e.type === "overview" ? CFG.sourceOverview : CFG.sourceSite);
+            var frame;
+            if (previous[e.key]) {
+                frame = previous[e.key].item;
+                frame.itemLayer = layer;
+                frame.contents = e.title;
+            } else {
+                var b = pg.bounds;
+                frame = pg.textFrames.add({itemLayer:layer,
+                   geometricBounds:[b[0]+10, b[1]+10, b[0]+30, b[1]+520], contents:e.title});
+                frame.label = markerLabel(e.key);
+            }
+            frame.parentStory.paragraphs[0].appliedParagraphStyle = style;
+            frame.nonprinting = true;
+            writeLine("Marker: " + e.title + " @ book page " +
+                (dest.info.first + pg.documentOffset) + " (page label " + pg.name + ")");
+        }
+        // The source style must exist in the TOC destination document even if
+        // its corresponding markers live in different .indd files.
+        getSourceStyle(coverDoc, CFG.sourceOverview);
+        getSourceStyle(coverDoc, CFG.sourceSite);
+    }
+    function setSourceLayersHidden() {
+        for (var i = 0; i < sourceDocs.length; i++) {
+            var layer = sourceDocs[i].doc.layers.itemByName(CFG.markerLayer);
+            if (layer.isValid) layer.visible = false;
+        }
+    }
+    function configureNativeTOC() {
+        var ink = getInk(coverDoc);
+        var over = getEntryStyle(coverDoc, CFG.entryOverview, 11, 0, ink);
+        var site = getEntryStyle(coverDoc, CFG.entrySite, 11.2, 4, ink);
+        var toc = coverDoc.tocStyles.itemByName(CFG.tocStyle);
+        if (!toc.isValid) toc = coverDoc.tocStyles.add({name:CFG.tocStyle});
+        toc.title = ""; // Page 2 already has a designed Table of Contents heading.
+        toc.includeBookDocuments = true;
+        toc.includeHidden = true;
+        toc.createBookmarks = true;
+        toc.makeAnchor = true;
+        toc.runIn = false;
+        toc.removeForcedLineBreak = true;
+        for (var i=toc.tocStyleEntries.length-1; i>=0; i--)
+            toc.tocStyleEntries[i].remove();
+        toc.tocStyleEntries.add(CFG.sourceOverview, {
+            formatStyle:over, level:1, pageNumberPosition:PageNumberPosition.AFTER_ENTRY,
+            separator:"\t", sortAlphabet:false
+        });
+        toc.tocStyleEntries.add(CFG.sourceSite, {
+            formatStyle:site, level:1, pageNumberPosition:PageNumberPosition.AFTER_ENTRY,
+            separator:"\t", sortAlphabet:false
+        });
+        return toc;
+    }
+    function getOldTOCFrames() {
+        return existingItemsWithLabel(coverDoc, CFG.tocFrameLabel);
+    }
+    function makeTOC(toc) {
+        var old = getOldTOCFrames();
+        if (old.length > 1) fail("More than one previous DEMO TOC frame was found.\n" +
+                                 "Remove duplicates manually before rerunning.");
+        var visibleLayer = getLayer(coverDoc, CFG.tocLayer, true);
+        // Adobe's createTOC() may initially place its text frame on page 1.
+        // We explicitly move the returned text container onto page 2.
+        var replacing = (old.length === 1);
+        var result = coverDoc.createTOC(toc, replacing, book, ["12pt","12pt"], false, visibleLayer);
+        var story = (result && result.length !== undefined) ? result[0] : result;
+        if (!story || !story.isValid || story.textContainers.length < 1)
+            fail("InDesign did not return a placed TOC story.\nReview the original book before retrying.");
+        var frame = story.textContainers[0];
+        frame.move(coverDoc.pages[1]);
+        frame.itemLayer = visibleLayer;
+        var b = coverDoc.pages[1].bounds;
+        // Fits within the white inset panel on the existing Letter-size page 2.
+        var width = b[3]-b[1];
+        var height = b[2]-b[0];
+        if (Math.abs(width-612)>30 || Math.abs(height-792)>30)
+            fail("Cover page 2 is no longer US Letter size. The TOC needs new bounds.");
+        frame.geometricBounds = [b[0]+126, b[1]+92, b[0]+413, b[1]+525];
+        frame.textFramePreferences.insetSpacing = [3,3,3,3];
+        frame.label = CFG.tocFrameLabel;
+        coverDoc.recompose();
+        if (frame.overflows) fail("The generated TOC is overset. No previous TOC was removed.\n" +
+                                  "Open Cover TOC.indd and resize the new labeled frame.");
+
+        var txt = String(story.contents);
+        var missing = [];
+        for (var i = 0; i < CFG.entries.length; i++) {
+            var v = CFG.entries[i].title;
+            var first = txt.indexOf(v);
+            if (first < 0 || txt.indexOf(v, first+v.length) >= 0) missing.push(v);
+        }
+        if (missing.length) fail("The native TOC did not produce exactly one entry for:\n" +
+                                 missing.join("\n") + "\n\nCheck that this book is fully linked. " +
+                                 "No old TOC frame was deleted.");
+        // If the update produced a new frame, remove only the OLD labeled one.
+        // If it updated the existing frame in place, leave that frame intact.
+        if (old.length === 1 && old[0].isValid && old[0].id !== frame.id) old[0].remove();
+        writeLine("Native TOC created on Cover TOC.indd page 2 with " + CFG.entries.length + " unique entries.");
+        return frame;
+    }
+    function saveAllChangedDocuments() {
+        for (var i = 0; i < sourceDocs.length; i++) {
+            if (sourceDocs[i].doc.modified) sourceDocs[i].doc.save();
+        }
+    }
+    function closeNewlyOpenedExceptCover() {
+        for (var i=0; i<newlyOpenedDocs.length; i++) {
+            var d = newlyOpenedDocs[i];
+            try { if (d && d.isValid && d !== coverDoc && !d.modified) d.close(SaveOptions.NO); }
+            catch (e) {}
+        }
+    }
+
+    try {
+        oldMeasurement = app.scriptPreferences.measurementUnit;
+        app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
+        book = findBook();
+        var totalPages = loadBookDocuments();
+        var existing = findPreviousMarkers();
+        if (getOldTOCFrames().length > 1)
+            fail("The current Cover TOC.indd has duplicate script-generated TOCs.");
+        var preview = buildPreview(existing, totalPages);
+        if (!confirm(preview + "\n\nApply TOC and bookmarks directly to this ORIGINAL book?\nNo backups or duplicate files will be created.")) {
+            closeNewlyOpenedExceptCover();
+            alert("Cancelled. No source files were changed.");
+            return;
+        }
+        writeLine("ORIGINAL BOOK (IN PLACE): " + book.fullName.fsName);
+        writeLine("DOCUMENTS: " + sourceDocs.length + "; BOOK PAGES: " + totalPages);
+        startedEditing = true;
+        makeOrRefreshMarkers(existing);
+        // Save the newly added source markers so book-level TOC collection
+        // reads the exact same sources regardless of document open state.
+        saveAllChangedDocuments();
+        var toc = configureNativeTOC();
+        var tocFrame = makeTOC(toc);
+        setSourceLayersHidden();
+        saveAllChangedDocuments();
+        closeNewlyOpenedExceptCover();
+        alert("DONE - the native TOC is on page 2 of Cover TOC.indd.\n" +
+              CFG.entries.length + " TOC entries with dot leaders and PDF bookmark sources.\n\n" +
+              "The original book documents were updated in place. No backup was created.\n\n" +
+              "NEXT: Export the FULL BOOK as Adobe PDF.\n" +
+              "In the PDF Export dialog, enable Bookmarks and Hyperlinks.\n" +
+              "Verify the 9 destinations and page numbers in Acrobat.");
+    } catch (err) {
+        var msg = "DEMO Example TOC script stopped:\n" + String(err);
+        if (startedEditing) msg += "\n\nThe original book documents may have already been changed or saved. " +
+                                  "Review them in InDesign before rerunning.";
+        alert(msg);
+    } finally {
+        try { if (oldMeasurement !== undefined) app.scriptPreferences.measurementUnit = oldMeasurement; }
+        catch (e) {}
+    }
+})();
